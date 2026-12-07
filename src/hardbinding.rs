@@ -239,23 +239,62 @@ mod hashing {
         })
     }
 
+    /// The informational status code a validator issues when a data hash
+    /// carries exclusion ranges beyond the one covering the manifest block.
+    pub const ADDITIONAL_EXCLUSIONS_PRESENT: &str =
+        "assertion.dataHash.additionalExclusionsPresent";
+
+    /// The outcome of a successful [`verify_data_hash_detailed`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Verified {
+        /// The assertion has exclusion ranges other than the manifest block, so
+        /// the validator shall issue [`ADDITIONAL_EXCLUSIONS_PRESENT`].
+        pub additional_exclusions_present: bool,
+    }
+
     /// Verify a `c2pa.hash.data` binding against `text`, following the validator
     /// procedure: apply the assertion's own exclusion ranges to the raw bytes,
     /// recompute the hash, and compare.
     ///
-    /// Returns [`Error::HashMismatch`] on a content mismatch,
-    /// [`Error::MalformedExclusion`] on out-of-order or overlapping ranges, and
+    /// Exclusion ranges in addition to the manifest block are honoured; use
+    /// [`verify_data_hash_detailed`] to learn whether any were present so the
+    /// informational `assertion.dataHash.additionalExclusionsPresent` code can
+    /// be issued.
+    ///
+    /// Returns [`Error::HashMismatch`] on a content mismatch, an exclusion that
+    /// covers the manifest block together with other data, or an exclusion
+    /// ending past the end of the asset; [`Error::MalformedExclusion`] on
+    /// out-of-order or overlapping ranges or a missing manifest-block range; and
     /// [`Error::UnsupportedAlgorithm`] if `alg` is outside the allowed list.
     pub fn verify_data_hash(text: &str, data_hash: &DataHash) -> Result<(), Error> {
+        verify_data_hash_detailed(text, data_hash).map(|_| ())
+    }
+
+    /// As [`verify_data_hash`], additionally reporting whether the assertion
+    /// has exclusion ranges beyond the one covering the manifest block.
+    pub fn verify_data_hash_detailed(text: &str, data_hash: &DataHash) -> Result<Verified, Error> {
         reject_bare_cr(text.as_bytes())?;
         let alg = Algorithm::from_id(&data_hash.alg)?;
         let located = manifest_exclusion(text)?;
-        if data_hash.exclusions != [located] {
-            return Err(Error::MalformedExclusion);
+        let block_end = located.start + located.length;
+        let overlaps_block =
+            |e: &Exclusion| e.start < block_end && e.start.saturating_add(e.length) > located.start;
+        let covering: Vec<&Exclusion> = data_hash
+            .exclusions
+            .iter()
+            .filter(|e| overlaps_block(e))
+            .collect();
+        match covering.as_slice() {
+            [e] if **e == located => {}
+            // The range holding the manifest block must hold only the block.
+            [_, ..] => return Err(Error::HashMismatch),
+            [] => return Err(Error::MalformedExclusion),
         }
         let covered = apply_exclusions(text.as_bytes(), &data_hash.exclusions)?;
         if alg.hash(&covered) == data_hash.hash {
-            Ok(())
+            Ok(Verified {
+                additional_exclusions_present: data_hash.exclusions.len() > 1,
+            })
         } else {
             Err(Error::HashMismatch)
         }
@@ -263,7 +302,10 @@ mod hashing {
 }
 
 #[cfg(feature = "hard-binding")]
-pub use hashing::{compute_data_hash, verify_data_hash, Algorithm, DataHash};
+pub use hashing::{
+    compute_data_hash, verify_data_hash, verify_data_hash_detailed, Algorithm, DataHash, Verified,
+    ADDITIONAL_EXCLUSIONS_PRESENT,
+};
 
 #[cfg(test)]
 mod tests {
@@ -367,18 +409,56 @@ mod tests {
         ));
     }
 
+    /// 2.5 (Validate_Asset_Content): exclusion ranges other than the manifest
+    /// store are tolerated and flagged with an informational status, not
+    /// rejected as malformed.
     #[cfg(feature = "hard-binding")]
     #[test]
-    fn verification_rejects_an_additional_exclusion() {
+    fn verification_honours_an_additional_exclusion_and_flags_it() {
         let embedded = embed_manifest("body\n", ManifestRef::Url(URL), "#", None).unwrap();
         let mut data_hash = compute_data_hash(&embedded, Algorithm::Sha256).unwrap();
-        data_hash.exclusions.push(Exclusion {
+        assert_eq!(
+            verify_data_hash_detailed(&embedded, &data_hash).unwrap(),
+            Verified {
+                additional_exclusions_present: false
+            }
+        );
+        // Exclude the final byte of the body and re-hash over both ranges.
+        let extra = Exclusion {
             start: embedded.len() - 1,
             length: 1,
-        });
+        };
+        data_hash.exclusions.push(extra);
+        use sha2::Digest;
+        let covered = apply_exclusions(embedded.as_bytes(), &data_hash.exclusions).unwrap();
+        data_hash.hash = sha2::Sha256::digest(&covered).to_vec();
+        assert_eq!(
+            verify_data_hash_detailed(&embedded, &data_hash).unwrap(),
+            Verified {
+                additional_exclusions_present: true
+            }
+        );
+        verify_data_hash(&embedded, &data_hash).unwrap();
+        // Tampering inside the additional range is, by design, not detected;
+        // tampering outside it still is.
+        let tampered = format!("{}X\n", &embedded[..embedded.len() - 2]);
+        assert!(matches!(
+            verify_data_hash(&tampered, &data_hash),
+            Err(Error::HashMismatch)
+        ));
+    }
+
+    /// An exclusion that spans the manifest block plus other bytes is not a
+    /// manifest-store-only range: mismatch.
+    #[cfg(feature = "hard-binding")]
+    #[test]
+    fn verification_rejects_an_exclusion_wider_than_the_block() {
+        let embedded = embed_manifest("body\n", ManifestRef::Url(URL), "#", None).unwrap();
+        let mut data_hash = compute_data_hash(&embedded, Algorithm::Sha256).unwrap();
+        data_hash.exclusions[0].length += 2;
         assert!(matches!(
             verify_data_hash(&embedded, &data_hash),
-            Err(Error::MalformedExclusion)
+            Err(Error::HashMismatch)
         ));
     }
 

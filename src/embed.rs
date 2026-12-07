@@ -4,9 +4,9 @@
 
 //! Embedding a C2PA manifest block into structured text.
 //!
-//! The block is placed either at the beginning of the file (recommended), at
-//! the end (when the first line is reserved by the host format, e.g. a shebang
-//! or XML declaration), or inside a front matter section. Placement determines
+//! The block is placed at the beginning of the file (recommended), at the end
+//! (when the first line is a shebang), immediately after an XML declaration, or
+//! inside an existing front matter section. Placement determines
 //! the hard-binding exclusion range; see [`crate::hardbinding`].
 
 use crate::{codec, error::Error, extract};
@@ -42,8 +42,19 @@ fn single_line(reference: &str, comment_prefix: &str, comment_suffix: Option<&st
         .to_string()
 }
 
-/// Embed a manifest block as the first line of the file using single-line
-/// comment syntax. This is the recommended placement.
+/// Embed a manifest block using the placement the specification requires for
+/// the file's shape:
+///
+/// - a file that already opens with a front matter section (`---` YAML or
+///   `+++` TOML, closed by a matching fence) gets the multi-line block inside
+///   it, and `comment_prefix`/`comment_suffix` are not used. No front matter
+///   section is ever introduced into a file that lacks one;
+/// - a file whose first line is a shebang (`#!`) gets the single-line block at
+///   the end of the file, as [`embed_manifest_at_end`];
+/// - an XML document gets the single-line block on its own line immediately
+///   after the XML declaration;
+/// - otherwise the single-line block becomes the first line (the recommended
+///   placement).
 pub fn embed_manifest(
     text: &str,
     manifest: ManifestRef<'_>,
@@ -51,13 +62,65 @@ pub fn embed_manifest(
     comment_suffix: Option<&str>,
 ) -> Result<String, Error> {
     validate_target(text)?;
+    if let Some(fence) = existing_front_matter_fence(text) {
+        return embed_front_matter(text, manifest, fence);
+    }
+    if text.starts_with("#!") {
+        return embed_manifest_at_end(text, manifest, comment_prefix, comment_suffix);
+    }
     let line = single_line(&manifest.render(), comment_prefix, comment_suffix);
+    if let Some(decl_end) = xml_declaration_end(text) {
+        return Ok(insert_after_xml_declaration(text, decl_end, &line));
+    }
     Ok(format!("{line}\n{text}"))
 }
 
+/// The fence of a front matter section that opens the file, if there is one:
+/// the first line is exactly `---` or `+++` and a later line closes it with the
+/// same fence (or `...` for YAML). A lone leading `---` with no closing fence
+/// is not a front matter section.
+fn existing_front_matter_fence(text: &str) -> Option<&'static str> {
+    let mut lines = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
+    let fence = match lines.next()? {
+        "---" => "---",
+        "+++" => "+++",
+        _ => return None,
+    };
+    lines
+        .any(|l| l == fence || (fence == "---" && l == "..."))
+        .then_some(fence)
+}
+
+/// Byte offset just past the `?>` of a leading XML declaration.
+fn xml_declaration_end(text: &str) -> Option<usize> {
+    let rest = text.strip_prefix("<?xml")?;
+    if !rest.starts_with([' ', '\t', '\r', '\n']) {
+        return None;
+    }
+    rest.find("?>").map(|p| "<?xml".len() + p + 2)
+}
+
+fn insert_after_xml_declaration(text: &str, decl_end: usize, line: &str) -> String {
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let rest = &text[decl_end..];
+    let (head, tail) = if let Some(r) = rest.strip_prefix("\r\n") {
+        (&text[..decl_end + 2], r)
+    } else if let Some(r) = rest.strip_prefix('\n') {
+        (&text[..decl_end + 1], r)
+    } else {
+        // Nothing, or other content, follows the declaration on its line: the
+        // block still goes on its own line.
+        return if rest.is_empty() {
+            format!("{text}{eol}{line}")
+        } else {
+            format!("{}{eol}{line}{eol}{rest}", &text[..decl_end])
+        };
+    };
+    format!("{head}{line}{eol}{tail}")
+}
+
 /// Embed a manifest block as the last line of the file. Use this when the first
-/// line is reserved by the host format (a shebang `#!/...` or an XML
-/// declaration `<?xml ...?>`), so the `-----END C2PA MANIFEST-----` delimiter
+/// line is reserved by the host format (a shebang `#!/...`), so the `-----END C2PA MANIFEST-----` delimiter
 /// appears on the final line as the specification requires.
 ///
 /// The block is separated from preceding content by a single newline; if the
@@ -85,7 +148,9 @@ pub fn embed_manifest_at_end(
 ///
 /// If `text` already opens with `fm_delim` on its first line the C2PA block is
 /// inserted at the top of that existing front matter; otherwise a new front
-/// matter section containing only the block is prepended.
+/// matter section containing only the block is prepended. The specification
+/// forbids a claim generator from introducing a front matter section into a
+/// file without one, so prefer [`embed_manifest`], which never does.
 pub fn embed_front_matter(
     text: &str,
     manifest: ManifestRef<'_>,
@@ -215,6 +280,97 @@ mod tests {
         assert!(result.starts_with(
             "---\n-----BEGIN C2PA MANIFEST-----\nu\n-----END C2PA MANIFEST-----\n---\n"
         ));
+    }
+
+    const U: &str = "https://example.com/m.c2pa";
+
+    #[test]
+    fn embed_manifest_goes_inside_existing_yaml_front_matter() {
+        let text = "---\ntitle: doc\n---\nbody\n";
+        let r = embed_manifest(text, ManifestRef::Url(U), "#", None).unwrap();
+        assert_eq!(
+            r,
+            format!("---\n-----BEGIN C2PA MANIFEST-----\n{U}\n-----END C2PA MANIFEST-----\ntitle: doc\n---\nbody\n")
+        );
+    }
+
+    #[test]
+    fn embed_manifest_goes_inside_existing_toml_front_matter() {
+        let text = "+++\ntitle = \"x\"\n+++\nbody\n";
+        let r = embed_manifest(text, ManifestRef::Url(U), "#", None).unwrap();
+        assert!(r.starts_with("+++\n-----BEGIN C2PA MANIFEST-----\n"));
+        assert!(r.ends_with("title = \"x\"\n+++\nbody\n"));
+    }
+
+    /// A leading `---` with no closing fence is not a front matter section, so
+    /// the single-line form is used and no fence is added.
+    #[test]
+    fn embed_manifest_does_not_treat_an_unclosed_fence_as_front_matter() {
+        let text = "---\nbody\n";
+        let r = embed_manifest(text, ManifestRef::Url(U), "#", None).unwrap();
+        assert!(r.starts_with("# -----BEGIN C2PA MANIFEST-----"));
+        assert!(r.ends_with("\n---\nbody\n"));
+    }
+
+    #[test]
+    fn embed_manifest_never_introduces_front_matter() {
+        let r = embed_manifest("# Heading\n", ManifestRef::Url(U), "#", None).unwrap();
+        assert!(r.lines().all(|l| l != "---" && l != "+++"));
+        assert!(r.starts_with("# -----BEGIN"));
+    }
+
+    #[test]
+    fn embed_manifest_places_block_at_end_after_a_shebang() {
+        let r = embed_manifest("#!/bin/sh\necho hi\n", ManifestRef::Url(U), "#", None).unwrap();
+        assert!(r.starts_with("#!/bin/sh\necho hi\n# -----BEGIN"));
+        assert!(r.ends_with("-----END C2PA MANIFEST-----"));
+    }
+
+    #[test]
+    fn embed_manifest_places_block_after_the_xml_declaration() {
+        let text = "<?xml version=\"1.0\"?>\n<rss/>\n";
+        let r = embed_manifest(text, ManifestRef::Url(U), "<!--", Some("-->")).unwrap();
+        assert_eq!(
+            r,
+            format!("<?xml version=\"1.0\"?>\n<!-- -----BEGIN C2PA MANIFEST----- {U} -----END C2PA MANIFEST----- -->\n<rss/>\n")
+        );
+    }
+
+    #[test]
+    fn xml_declaration_placement_handles_crlf_and_same_line_content() {
+        let crlf = "<?xml version=\"1.0\"?>\r\n<a/>\r\n";
+        let r = embed_manifest(crlf, ManifestRef::Url("u"), "<!--", Some("-->")).unwrap();
+        assert_eq!(
+            r,
+            "<?xml version=\"1.0\"?>\r\n<!-- -----BEGIN C2PA MANIFEST----- u -----END C2PA MANIFEST----- -->\r\n<a/>\r\n"
+        );
+        let same = "<?xml version=\"1.0\"?><a/>";
+        let r = embed_manifest(same, ManifestRef::Url("u"), "<!--", Some("-->")).unwrap();
+        assert_eq!(
+            r,
+            "<?xml version=\"1.0\"?>\n<!-- -----BEGIN C2PA MANIFEST----- u -----END C2PA MANIFEST----- -->\n<a/>"
+        );
+        let only = embed_manifest(
+            "<?xml version=\"1.0\"?>",
+            ManifestRef::Url("u"),
+            "<!--",
+            Some("-->"),
+        )
+        .unwrap();
+        assert!(only.ends_with("-->") && only.starts_with("<?xml version=\"1.0\"?>\n<!--"));
+    }
+
+    #[test]
+    fn embedded_blocks_in_all_placements_round_trip() {
+        for text in [
+            "---\na: 1\n---\nbody\n",
+            "#!/bin/sh\necho\n",
+            "<?xml version=\"1.0\"?>\n<a/>\n",
+            "plain\n",
+        ] {
+            let r = embed_manifest(text, ManifestRef::Url(U), "#", None).unwrap();
+            assert_eq!(extract::extract_manifest(&r).unwrap().reference, U);
+        }
     }
 
     #[test]

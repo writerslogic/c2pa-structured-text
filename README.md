@@ -1,12 +1,19 @@
-### c2pa-structured-text
+<!-- repo-header:start -->
+<img src="https://github.com/writerslogic.png?size=160" alt="c2pa-structured-text logo" width="120" align="left">
 
-C2PA manifest embedding for structured text formats using ASCII armour delimiters.
+<h1>c2pa-structured-text</h1>
 
-[![CI](https://img.shields.io/github/actions/workflow/status/writerslogic/c2pa-structured-text/ci.yml?branch=main&label=CI)](https://github.com/writerslogic/c2pa-structured-text/actions/workflows/ci.yml) [![OpenSSF Scorecard](https://img.shields.io/ossf-scorecard/github.com/writerslogic/c2pa-structured-text)](https://securityscorecards.dev/viewer/?uri=github.com/writerslogic/c2pa-structured-text) [![crates.io](https://img.shields.io/crates/v/c2pa-structured-text.svg)](https://crates.io/crates/c2pa-structured-text) [![License](https://img.shields.io/crates/l/c2pa-structured-text.svg)](#license)
+<p><strong>C2PA manifest embedding for structured text formats using ASCII armour delimiters</strong></p>
+
+<br clear="left">
+
+[![CI](https://img.shields.io/github/actions/workflow/status/writerslogic/c2pa-structured-text/release.yml?style=flat-square&labelColor=20232a&branch=main&label=CI)](https://github.com/writerslogic/c2pa-structured-text/actions/workflows/release.yml) [![OpenSSF Scorecard](https://img.shields.io/ossf-scorecard/github.com/writerslogic/c2pa-structured-text?style=flat-square&labelColor=20232a&label=OpenSSF)](https://securityscorecards.dev/viewer/?uri=github.com/writerslogic/c2pa-structured-text) [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/14414/badge)](https://www.bestpractices.dev/projects/14414) [![License](https://img.shields.io/github/license/writerslogic/c2pa-structured-text?style=flat-square&labelColor=20232a&color=007ec6&label=license)](https://github.com/writerslogic/c2pa-structured-text/blob/main/LICENSE-APACHE) [![Code of Conduct](https://img.shields.io/badge/code%20of%20conduct-Contributor%20Covenant%202.1-6a4c93?style=flat-square&labelColor=20232a)](https://github.com/writerslogic/c2pa-structured-text/blob/main/CODE_OF_CONDUCT.md) [![C2PA](https://img.shields.io/badge/standard-C2PA%20related-6a4c93?style=flat-square&labelColor=20232a)](https://c2pa.org/) [![GitHub Sponsors](https://img.shields.io/badge/GitHub%20Sponsors-Sponsor-EA4AAA?style=flat-square&labelColor=20232a)](https://github.com/sponsors/dcondrey) <a href="https://crates.io/crates/c2pa-structured-text"><img src="https://img.shields.io/crates/v/c2pa-structured-text.svg?style=flat-square&labelColor=20232a&color=007ec6" alt="crates.io"></a> <a href="https://docs.rs/c2pa-structured-text"><img src="https://img.shields.io/docsrs/c2pa-structured-text?style=flat-square&labelColor=20232a&color=007ec6" alt="docs.rs"></a>
+[![C2PA 2.5 | Compliant](https://img.shields.io/badge/C2PA_2.5-Compliant-2ea44f?style=flat-square)](https://spec.c2pa.org/specifications/specifications/2.5/specs/C2PA_Specification.html)
+<!-- repo-header:end -->
 
 ## Overview
 
-Implements the **Embedding Manifests into Structured Text** section of the [C2PA Technical Specification](https://spec.c2pa.org/specifications/specifications/2.4/specs/C2PA_Specification.html#_embedding_manifests_into_structured_text), which associates a C2PA Manifest Store with source code, configuration files, markup, and other text formats that support comment syntax or front matter conventions.
+Implements the **Embedding Manifests into Structured Text** section of the [C2PA Technical Specification](https://spec.c2pa.org/specifications/specifications/2.5/specs/C2PA_Specification.html#embedding_manifests_into_structured_text), which associates a C2PA Manifest Store with source code, configuration files, markup, and other text formats that support comment syntax or front matter conventions.
 
 The manifest block uses fixed ASCII armour-style delimiters modelled on [RFC 4880](https://www.rfc-editor.org/rfc/rfc4880#section-6.2):
 
@@ -52,7 +59,7 @@ let signed = embed_manifest(
 // print('hello')
 ```
 
-`embed_manifest_at_end` places the block on the last line (for files whose first line is reserved, e.g. a shebang or XML declaration), and `embed_front_matter` writes the multi-line form inside YAML/TOML front matter.
+`embed_manifest` chooses the placement the specification requires: inside an existing YAML (`---`) or TOML (`+++`) front matter section using the multi-line form (the comment prefix is then unused; a front matter section is never introduced into a file that lacks one), at the end of the file when the first line is a shebang, on its own line immediately after an XML declaration, and otherwise as the first line. `embed_manifest_at_end` forces end placement, and `embed_front_matter` writes the multi-line form for a fence you name (it creates a section if the file has none, which the specification does not allow a claim generator to do).
 
 ### Extract a manifest reference
 
@@ -66,12 +73,15 @@ let result = extract_manifest(text).unwrap();
 assert_eq!(result.reference, "https://example.com/m.c2pa");
 
 // A `data:application/c2pa;base64,` reference decodes to the manifest bytes;
-// anything else is treated as an external URI.
+// any other `data:` URI is rejected; anything else with a URI scheme is an
+// external URI.
 match classify_reference(&result.reference).unwrap() {
     Reference::Url(url) => { /* fetch it */ }
     Reference::Embedded(bytes) => { /* raw JUMBF manifest store */ }
 }
 ```
+
+Extraction follows the specification's locating procedure: it searches the whole file in binary mode for the delimiters and does not require the block to be the first or last line or to sit inside front matter. Zero blocks, one lone delimiter, or more than one block mean no manifest was located. The reference is trimmed of only U+0020, U+0009, U+000A and U+000D.
 
 ## The Hard Binding
 
@@ -142,15 +152,14 @@ The crate is **format-agnostic**: it does not hard-code a fixed list of language
 
 ### Applicability and exclusions
 
-Per the specification, the structured-text method applies to any `text/*` (or plain-text) asset **not** already covered by a format-specific embedding method, provided it has a comment syntax or front matter. The following are **out of scope** and will not round-trip through this crate:
+Per the specification, the structured-text method applies to any `text/*` (or plain-text) asset **not** already covered by a format-specific embedding method, provided it has a comment syntax or front matter. WebVTT is within scope (see the WebVTT example in the specification and the specialised [c2pa-vtt](https://github.com/writerslogic/c2pa-vtt) crate). The following are **out of scope**:
 
 | Not supported | Why | Use instead |
 |---|---|---|
-| JSON, CSV | No comment or front matter syntax — nothing to carry the block | none (embed in a container) |
+| JSON, CSV (and other formats with neither comment syntax nor front matter) | Nothing to carry the block | a format-specific extension point, an external manifest, or a container |
 | HTML | Has its own C2PA embedding method | the HTML embedding method |
 | SVG, TTML | Have their own C2PA embedding methods | the SVG / TTML methods |
-| WebVTT | Structured text, but streaming placement is specialised | [c2pa-vtt](https://github.com/writerslogic/c2pa-vtt) |
-| Unstructured/plain prose | No stable comment location; use invisible codepoints | [c2pa-text](https://crates.io/crates/c2pa-text) |
+| Append-only files (application logs, event logs, JSONL streams) | Covered by the append-only text method, which uses `-----BEGIN C2PA CHECKPOINT-----` sentinels | the append-only text method |
 
 Line endings must be LF or CRLF (bare CR is rejected). When structured text is carried inside a container (MP4, PDF, ZIP), prefer embedding in the container.
 
