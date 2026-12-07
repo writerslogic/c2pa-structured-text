@@ -76,7 +76,7 @@ pub(crate) fn locate_block(text: &str) -> Result<Block, Error> {
         return Err(Error::MultipleBlocks);
     }
 
-    let reference = trimmed_once.trim().to_string();
+    let reference = trim_reference(trimmed_once).to_string();
     if reference.is_empty() {
         return Err(Error::EmptyReference);
     }
@@ -91,6 +91,13 @@ pub(crate) fn locate_block(text: &str) -> Result<Block, Error> {
         line_start,
         line_end,
     })
+}
+
+/// Trim exactly the whitespace the specification names for a manifest
+/// reference: U+0020, U+0009, U+000A and U+000D. `str::trim` would also strip
+/// other Unicode whitespace (e.g. U+00A0, U+2003).
+fn trim_reference(s: &str) -> &str {
+    s.trim_matches([' ', '\t', '\n', '\r'])
 }
 
 /// The result of extracting a manifest block: the reference plus the byte offset
@@ -248,6 +255,19 @@ mod tests {
     fn nested_begin_before_end_is_rejected() {
         let text = "# -----BEGIN C2PA MANIFEST----- https://a.com -----BEGIN C2PA MANIFEST----- https://b.com -----END C2PA MANIFEST-----\n";
         assert!(matches!(extract_manifest(text), Err(Error::MultipleBlocks)));
+    }
+
+    /// Only U+0020, U+0009, U+000A and U+000D are trimmed from the reference;
+    /// other Unicode whitespace (here U+00A0 and U+2003) is preserved.
+    #[test]
+    fn reference_trim_uses_only_the_four_specified_characters() {
+        let text = "# -----BEGIN C2PA MANIFEST-----\t \u{a0}https://a.com/m\u{2003} \t-----END C2PA MANIFEST-----\n";
+        assert_eq!(
+            extract_manifest(text).unwrap().reference,
+            "\u{a0}https://a.com/m\u{2003}"
+        );
+        let only = "# -----BEGIN C2PA MANIFEST----- \u{a0} -----END C2PA MANIFEST-----\n";
+        assert_eq!(extract_manifest(only).unwrap().reference, "\u{a0}");
     }
 
     #[test]
