@@ -184,3 +184,7 @@ Found a vulnerability? Please report it privately — see [SECURITY.md](./SECURI
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT License](LICENSE-MIT) at your option.
 
 Built by [WritersLogic](https://writerslogic.com)
+
+## Contributing
+
+[See the contribution guidelines.](CONTRIBUTING.md)
